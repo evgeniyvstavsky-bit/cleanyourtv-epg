@@ -14,7 +14,10 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,20 +47,47 @@ def xmltime(value):
         return None
 
 
+def validate_download(path):
+    size = path.stat().st_size
+    if not 200000 <= size <= 45000000:
+        raise ValueError(f'Unexpected compressed size: {size}')
+    # HTTP 200 and a valid gzip header do not guarantee a complete transfer.
+    # Read through the trailer and check XML before processing either source.
+    parser = expat.ParserCreate()
+    expanded = 0
+    with gzip.open(path, 'rb') as stream:
+        while chunk := stream.read(256 * 1024):
+            expanded += len(chunk)
+            if expanded > 768 * 1024 * 1024:
+                raise ValueError('EPG exceeds expanded size limit')
+            parser.Parse(chunk, False)
+    parser.Parse(b'', True)
+    return size
+
+
 def download(url, destination):
-    print('Downloading:', url, flush=True)
-    subprocess.run([
-        'curl', '--http1.1', '-fL', '--connect-timeout', '15',
-        '--max-time', '180', '--retry', '3', '--retry-all-errors',
-        '--retry-delay', '4', '-o', str(destination), url
-    ], check=True)
-    size = destination.stat().st_size
-    if size < 200000 or size > 45000000:
-        raise RuntimeError(f'Unexpected size for {url}: {size}')
-    with destination.open('rb') as f:
-        if f.read(2) != b'\x1f\x8b':
-            raise RuntimeError(f'Not a gzip EPG: {url}')
-    print('Downloaded compressed bytes:', size)
+    part = destination.with_suffix('.gz.part')
+    for attempt in range(1, 5):
+        print(f'Downloading {url} (attempt {attempt}/4)', flush=True)
+        try:
+            subprocess.run([
+                'curl', '--http1.1', '-fsSL', '--connect-timeout', '15',
+                '--max-time', '180', '--max-filesize', '45000000',
+                '--proto', '=https', '--proto-redir', '=https',
+                '-H', 'Cache-Control: no-cache', '-o', str(part), url
+            ], check=True)
+            size = validate_download(part)
+            os.replace(part, destination)
+            print('Validated compressed bytes:', size, flush=True)
+            return
+        except (subprocess.CalledProcessError, EOFError, gzip.BadGzipFile,
+                zlib.error, expat.ExpatError, ValueError) as error:
+            print(f'Feed rejected: {type(error).__name__}: {error}', flush=True)
+            if attempt == 4:
+                raise
+        finally:
+            part.unlink(missing_ok=True)
+        time.sleep(5 * attempt)
 
 
 def stream_programmes(filename):
@@ -76,7 +106,8 @@ legacy = {str(x['xmltv_id']): str(x['name']) for x in mapping}
 if len(legacy) != len(mapping) or len(legacy) < 60:
     raise RuntimeError('Invalid channels.json; refusing to change published EPG')
 
-rows = list(csv.DictReader((ROOT / 'hometv-matching.csv').open(encoding='utf-8-sig', newline='')))
+with (ROOT / 'hometv-matching.csv').open(encoding='utf-8-sig', newline='') as mapping_csv:
+    rows = list(csv.DictReader(mapping_csv))
 if len(rows) != 230 or len({r['new_tvg_id'] for r in rows}) != 230:
     raise RuntimeError('Unexpected HomeTV matching report; expected 230 unique records')
 
